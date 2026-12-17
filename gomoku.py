@@ -1,7 +1,7 @@
 import json
 import string
 from base64 import b32decode, b32encode
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -9,7 +9,7 @@ EMPTY = "·"
 BLACK = "X"
 WHITE = "O"
 STONES = (BLACK, WHITE)
-COLUMNS = string.ascii_uppercase
+COLUMNS = string.ascii_uppercase.replace("I", "")
 DEFAULT_SIZE = 15
 MIN_SIZE = 3
 MAX_SIZE = 25
@@ -41,7 +41,7 @@ class Move(NamedTuple):
     stone: str
 
 
-@lru_cache
+@cache
 def winning_part(line, length):
     chain = []
     for move in line:
@@ -68,7 +68,7 @@ class Desk:
 
     def __init__(self, size=DEFAULT_SIZE, win=DEFAULT_WIN):
         self.size = size
-        self.win = win
+        self.WIN = win
         self.board = []
         self.history = []
         self.messages = []
@@ -81,6 +81,7 @@ class Desk:
         self.board[center][center] = first.stone
         self.history = [first]
         self.messages = [
+            f"Цель игры: {self.WIN} в ряд",
             self.last_move_message("Первый ход"),
             self.next_stone_message(),
         ]
@@ -103,7 +104,14 @@ class Desk:
             f"{number:>{width}} {self.ROW_FORMATS[self.size].format(*row)} {number}"
             for number, row in enumerate(self.board, 1)
         )
-        print(self.HEADERS[self.size], *rows, self.HEADERS[self.size], sep="\n")
+        print(
+            self.HEADERS[self.size],
+            *rows,
+            self.HEADERS[self.size],
+            *self.messages,
+            sep="\n",
+        )
+        self.messages.clear()
 
     def player_to_cell(self, place):
         place = place.strip().upper()
@@ -119,6 +127,12 @@ class Desk:
         return f"{COLUMNS[column]}{row + 1}"
 
     def move(self, place, stone=None):
+        if self.find_win_line():
+            self.messages.append("Игра уже окончена: есть победитель")
+            return
+        if len(self.history) == self.size * self.size:
+            self.messages.append("Игра окончена: свободных ячеек нет")
+            return
         row, column, place = self.player_to_cell(place)
         if self.board[row][column] != EMPTY:
             self.messages.append(f"Ячейка {place} уже занята")
@@ -139,18 +153,18 @@ class Desk:
         return 0 <= row < self.size and 0 <= column < self.size
 
     def find_win_line(self):
-        for last in reversed(self.history):
-            for row_step, column_step in DIRECTIONS:
-                line = tuple(
-                    Move(row, column, self.board[row][column])
-                    for shift in range(1 - self.win, self.win)
-                    if self.inside(
-                        row := last.row + row_step * shift,
-                        column := last.column + column_step * shift,
-                    )
+        last = self.history[-1]
+        for row_step, column_step in DIRECTIONS:
+            line = tuple(
+                Move(row, column, self.board[row][column])
+                for shift in range(1 - self.WIN, self.WIN)
+                if self.inside(
+                    row := last.row + row_step * shift,
+                    column := last.column + column_step * shift,
                 )
-                if result := winning_part(line, self.win):
-                    return result
+            )
+            if result := winning_part(line, self.WIN):
+                return result
         return []
 
     def undo(self, count=1):
@@ -170,7 +184,7 @@ class Desk:
         data = {
             "version": DATA_VERSION,
             "size": self.size,
-            "win": self.win,
+            "win": self.WIN,
             "history": self.history,
         }
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -183,11 +197,14 @@ class Desk:
         self.save_data(AUTO_SAVE)
 
     @staticmethod
-    def load(name=None, size=DEFAULT_SIZE, win=DEFAULT_WIN):
+    def load(name=None, size=None, win=None):
+        if name is None and (size is not None or win is not None):
+            AUTO_SAVE.unlink(missing_ok=True)
+            return Desk(size or DEFAULT_SIZE, win or DEFAULT_WIN)
         path = AUTO_SAVE if name is None else save_path(name)
         if not path.exists():
             if name is None:
-                return Desk(size, win)
+                return Desk(DEFAULT_SIZE, DEFAULT_WIN)
             raise ValueError("сохранение не найдено")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -195,11 +212,15 @@ class Desk:
                 raise ValueError("неподдерживаемая версия сохранения")
             desk = Desk(data["size"], data["win"])
             desk.board = [[EMPTY for _ in range(desk.size)] for _ in range(desk.size)]
-            desk.history = [Move(*move) for move in data["history"]]
-            for move in desk.history:
+            desk.history = []
+            for move in map(Move._make, data["history"]):
                 desk.board[move.row][move.column] = move.stone
+                desk.history.append(move)
+                if desk.find_win_line():
+                    break
             desk.messages = [
                 "Игра восстановлена",
+                f"Цель игры: {desk.WIN} в ряд",
                 desk.last_move_message(),
                 desk.next_stone_message(),
             ]
@@ -220,18 +241,25 @@ def available_saves():
         if path.resolve() == AUTO_SAVE.resolve():
             continue
         try:
-            names.append(b32decode(path.stem).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            name = b32decode(path.stem).decode("utf-8")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            names.append((
+                name,
+                data["size"],
+                data["win"],
+                len(data["history"]),
+            ))
+        except (ValueError, UnicodeDecodeError, KeyError, TypeError, OSError,
+                json.JSONDecodeError):
             pass
-    return sorted(names)
+    return sorted(names, key=lambda item: item[0])
 
 
-def play(desk):
+def main(size, win, restore=True):
+    desk = Desk.load() if restore else Desk.load(size=size, win=win)
     while True:
         try:
             desk.show()
-            list(map(print, desk.messages))
-            desk.messages.clear()
             text = input("> ").strip()
             if not text:
                 continue
@@ -256,10 +284,13 @@ def play(desk):
                 case "l", name if name:
                     desk = Desk.load(name)
                 case "l", "":
-                    names = available_saves()
-                    if names:
+                    saves = available_saves()
+                    if saves:
                         desk.messages.append("Сохранения:")
-                        desk.messages.extend(f"- {name}" for name in names)
+                        desk.messages.extend(
+                            f"  {name}: поле {size}×{size}, победа {win}, ходов {moves}"
+                            for name, size, win, moves in saves
+                        )
                     else:
                         desk.messages.append("Сохранений нет")
                 case place, "":
@@ -270,7 +301,7 @@ def play(desk):
                     print(HELP)
         except EOFError:
             break
-        except (ValueError, OSError, KeyError, TypeError, json.JSONDecodeError) as error:
+        except Exception as error:
             desk.messages.append(f"Ошибка: {error}")
     return desk
 
@@ -278,10 +309,6 @@ def play(desk):
 if __name__ == "__main__":
     import argparse
     import sys
-
-    def main(size, win, restore=True):
-        desk = Desk.load(size=size, win=win) if restore else Desk(size, win)
-        play(desk)
 
     def odd_size(text):
         value = int(text)
@@ -308,6 +335,4 @@ if __name__ == "__main__":
     if win > args.s:
         parser.error("длина победной цепочки не может быть больше поля")
     has_parameters = len(sys.argv) > 1
-    if has_parameters:
-        AUTO_SAVE.unlink(missing_ok=True)
     main(args.s, win, restore=not has_parameters)

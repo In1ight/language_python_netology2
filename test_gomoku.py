@@ -1,6 +1,8 @@
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -83,9 +85,23 @@ class GomokuTests(unittest.TestCase):
         desk = gomoku.Desk(5, 3)
         self.assertEqual(
             set(desk.__dict__),
-            {"size", "win", "board", "history", "messages"},
+            {"size", "WIN", "board", "history", "messages"},
         )
         self.assertEqual(desk.next_stone, gomoku.WHITE)
+
+    def test_columns_skip_letter_i(self):
+        desk = gomoku.Desk(15, 5)
+        self.assertEqual(desk.player_to_cell("J1"), (0, 8, "J1"))
+        with self.assertRaises(ValueError):
+            desk.player_to_cell("I1")
+
+    def test_show_prints_and_clears_messages(self):
+        desk = gomoku.Desk(3, 3)
+        output = StringIO()
+        with redirect_stdout(output):
+            desk.show()
+        self.assertIn("Цель игры: 3 в ряд", output.getvalue())
+        self.assertEqual(desk.messages, [])
 
     def test_undo_changes_history_and_messages(self):
         desk = gomoku.Desk(5, 3)
@@ -101,6 +117,34 @@ class GomokuTests(unittest.TestCase):
             ["Предыдущий ход: C3 X", "Следующий камень: O"],
         )
 
+    def test_move_is_rejected_after_victory(self):
+        desk = gomoku.Desk(5, 3)
+        desk.messages.clear()
+        for place in ("A1", "B1", "C1"):
+            desk.move(place, gomoku.BLACK)
+            desk.messages.clear()
+        before = list(desk.history)
+        desk.move("E5", gomoku.WHITE)
+        self.assertEqual(desk.history, before)
+        self.assertEqual(desk.messages, ["Игра уже окончена: есть победитель"])
+
+    def test_move_is_rejected_on_full_board(self):
+        desk = gomoku.Desk(3, 3)
+        pattern = (
+            (gomoku.BLACK, gomoku.WHITE, gomoku.BLACK),
+            (gomoku.BLACK, gomoku.BLACK, gomoku.WHITE),
+            (gomoku.WHITE, gomoku.BLACK, gomoku.WHITE),
+        )
+        desk.board = [list(row) for row in pattern]
+        desk.history = [
+            gomoku.Move(row, column, pattern[row][column])
+            for row in range(3)
+            for column in range(3)
+        ]
+        desk.messages.clear()
+        desk.move("A1")
+        self.assertEqual(desk.messages, ["Игра окончена: свободных ячеек нет"])
+
     def test_save_name_is_encoded_and_restored(self):
         name = "/:\\"
         desk = gomoku.Desk(5, 3)
@@ -113,13 +157,53 @@ class GomokuTests(unittest.TestCase):
                 files = list(folder.glob("*.json"))
                 self.assertEqual(len(files), 1)
                 self.assertNotIn(name, files[0].name)
-                self.assertEqual(gomoku.available_saves(), [name])
+                self.assertEqual(
+                    gomoku.available_saves(),
+                    [(name, 5, 3, len(desk.history))],
+                )
                 restored = gomoku.Desk.load(name)
                 data = json.loads(files[0].read_text(encoding="utf-8"))
         self.assertEqual(set(data), {"version", "size", "win", "history"})
         self.assertEqual(restored.history, desk.history)
         self.assertEqual(restored.board, desk.board)
         self.assertEqual(restored.messages[0], "Игра восстановлена")
+
+    def test_load_stops_at_first_victory(self):
+        history = [
+            (2, 2, gomoku.BLACK),
+            (0, 0, gomoku.BLACK),
+            (0, 1, gomoku.BLACK),
+            (0, 2, gomoku.BLACK),
+            (4, 4, gomoku.WHITE),
+        ]
+        data = {
+            "version": gomoku.DATA_VERSION,
+            "size": 5,
+            "win": 3,
+            "history": history,
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            with patch("gomoku.Path.cwd", return_value=folder):
+                path = gomoku.save_path("legacy")
+                path.write_text(json.dumps(data), encoding="utf-8")
+                restored = gomoku.Desk.load("legacy")
+        self.assertEqual(len(restored.history), 4)
+        restored.messages.clear()
+        restored.move("D5")
+        self.assertEqual(restored.messages, ["Игра уже окончена: есть победитель"])
+
+    def test_bad_save_does_not_hide_good_saves(self):
+        desk = gomoku.Desk(5, 3)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            with patch("gomoku.Path.cwd", return_value=folder):
+                desk.save("good")
+                gomoku.save_path("bad").mkdir()
+                self.assertEqual(
+                    gomoku.available_saves(),
+                    [("good", 5, 3, len(desk.history))],
+                )
 
     def test_autosave_is_restored_and_deleted(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -128,8 +212,13 @@ class GomokuTests(unittest.TestCase):
                 desk = gomoku.Desk(5, 3)
                 desk.move("A1")
                 desk.save_auto()
-                restored = gomoku.Desk.load(size=15, win=5)
+                restored = gomoku.Desk.load()
                 self.assertEqual(restored.size, 5)
+                self.assertFalse(auto_save.exists())
+
+                desk.save_auto()
+                new_game = gomoku.Desk.load(size=7, win=3)
+                self.assertEqual((new_game.size, new_game.WIN), (7, 3))
                 self.assertFalse(auto_save.exists())
 
 
