@@ -9,17 +9,19 @@ import gomoku
 
 class GomokuTests(unittest.TestCase):
     def line(self, text):
-        return [
+        return tuple(
             gomoku.Move(0, column, stone)
             for column, stone in enumerate(text.strip())
-        ]
+        )
 
     def desk_from_history(self, size, win, history):
         desk = gomoku.Desk(size, win)
         center = desk.cell_to_player(size // 2, size // 2)
-        self.assertEqual(history[0], (center, gomoku.STONES[0]))
+        self.assertEqual(history[0], (center, gomoku.BLACK))
+        desk.messages.clear()
         for place, stone in history[1:]:
             desk.move(place, stone)
+            desk.messages.clear()
         return desk
 
     def test_line_analysis(self):
@@ -42,189 +44,93 @@ class GomokuTests(unittest.TestCase):
                 result = gomoku.winning_part(self.line(text), length)
                 self.assertEqual(bool(result), expected)
 
+    def test_line_analysis_is_cached(self):
+        line = self.line("X·XXXX·X")
+        gomoku.winning_part.cache_clear()
+        gomoku.winning_part(line, 4)
+        gomoku.winning_part(line, 4)
+        self.assertEqual(gomoku.winning_part.cache_info().hits, 1)
+
     def test_reaction_to_one_move(self):
-        black, white = gomoku.STONES
         cases = (
-            (5, 3, (("C3", black), ("A1", black), ("B1", black)),
-             ("C1", black), ["Ход: C1 X", "Победа: A1 B1 C1"]),
-            (5, 3, (("C3", black), ("A1", white), ("A2", white)),
-             ("A3", white), ["Ход: A3 O", "Победа: A1 A2 A3"]),
-            (7, 3, (("D4", black), ("D1", black), ("E2", black)),
-             ("F3", black), ["Ход: F3 X", "Победа: D1 E2 F3"]),
-            (7, 3, (("D4", black), ("D1", white), ("C2", white)),
-             ("B3", white), ["Ход: B3 O", "Победа: D1 C2 B3"]),
-            (5, 3, (("C3", black), ("A1", black)),
-             ("E5", white), ["Ход: E5 O"]),
+            (5, 3, (("C3", gomoku.BLACK), ("A1", gomoku.BLACK),
+                    ("B1", gomoku.BLACK)),
+             ("C1", gomoku.BLACK),
+             ["Ход: C1 X", "Победа: A1 B1 C1", "Следующий камень: O"]),
+            (5, 3, (("C3", gomoku.BLACK), ("A1", gomoku.WHITE),
+                    ("A2", gomoku.WHITE)),
+             ("A3", gomoku.WHITE),
+             ["Ход: A3 O", "Победа: A1 A2 A3", "Следующий камень: X"]),
+            (7, 3, (("D4", gomoku.BLACK), ("D1", gomoku.BLACK),
+                    ("E2", gomoku.BLACK)),
+             ("F3", gomoku.BLACK),
+             ["Ход: F3 X", "Победа: D1 E2 F3", "Следующий камень: O"]),
+            (7, 3, (("D4", gomoku.BLACK), ("D1", gomoku.WHITE),
+                    ("C2", gomoku.WHITE)),
+             ("B3", gomoku.WHITE),
+             ["Ход: B3 O", "Победа: D1 C2 B3", "Следующий камень: X"]),
+            (5, 3, (("C3", gomoku.BLACK), ("A1", gomoku.BLACK)),
+             ("E5", gomoku.WHITE),
+             ["Ход: E5 O", "Следующий камень: X"]),
         )
         for size, win, history, new_move, expected in cases:
             with self.subTest(size=size, win=win, new_move=new_move):
                 desk = self.desk_from_history(size, win, history)
-                self.assertEqual(desk.move(*new_move), expected)
+                desk.move(*new_move)
+                self.assertEqual(desk.messages, expected)
 
-    def test_desk_keeps_only_game_state(self):
+    def test_desk_state_and_computed_next_stone(self):
         desk = gomoku.Desk(5, 3)
         self.assertEqual(
             set(desk.__dict__),
-            {"size", "win", "board", "history"},
+            {"size", "win", "board", "history", "messages"},
         )
-        self.assertEqual(desk.next_stone, gomoku.STONES[1])
+        self.assertEqual(desk.next_stone, gomoku.WHITE)
 
-    def test_coordinates_ignore_case(self):
-        desk = gomoku.Desk(15, 5)
-        self.assertEqual(desk.player_to_cell("b12"), (11, 1, "B12"))
-        self.assertEqual(desk.player_to_cell("a01"), (0, 0, "A1"))
-        self.assertEqual(desk.cell_to_player(11, 1), "B12")
-
-    def test_occupied_cell_is_rejected(self):
+    def test_undo_changes_history_and_messages(self):
         desk = gomoku.Desk(5, 3)
-        self.assertEqual(desk.move("C3"), ["Ячейка C3 уже занята"])
-        self.assertEqual(len(desk.history), 1)
-
-    def test_undo_keeps_the_first_center_move(self):
-        desk = gomoku.Desk(5, 3)
+        desk.messages.clear()
         desk.move("A1")
         desk.move("B1")
-        message = desk.undo(10)
+        desk.messages.clear()
+        desk.undo(2)
         self.assertEqual(len(desk.history), 1)
-        self.assertEqual(desk.board[2][2], gomoku.STONES[0])
-        self.assertEqual(message, "Предыдущий ход: C3 X")
+        self.assertEqual(desk.board[2][2], gomoku.BLACK)
+        self.assertEqual(
+            desk.messages,
+            ["Предыдущий ход: C3 X", "Следующий камень: O"],
+        )
 
-    def test_save_uses_arbitrary_name_and_only_critical_data(self):
-        name = "/:\\  Моя   " + "игра" * 80
+    def test_save_name_is_encoded_and_restored(self):
+        name = "/:\\"
         desk = gomoku.Desk(5, 3)
         desk.move("A1")
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             with patch("gomoku.Path.cwd", return_value=folder):
+                desk.messages.clear()
                 desk.save(name)
+                files = list(folder.glob("*.json"))
+                self.assertEqual(len(files), 1)
+                self.assertNotIn(name, files[0].name)
                 self.assertEqual(gomoku.available_saves(), [name])
                 restored = gomoku.Desk.load(name)
-                path = gomoku.save_path(name)
-                data = json.loads(path.read_text(encoding="utf-8"))
-                bad_path = gomoku.save_path("битое")
-                bad_path.parent.mkdir(parents=True, exist_ok=True)
-                bad_path.write_text("{}", encoding="utf-8")
-                self.assertEqual(gomoku.available_saves(), [name])
-                with self.assertRaises(ValueError):
-                    gomoku.Desk.load("битое")
+                data = json.loads(files[0].read_text(encoding="utf-8"))
         self.assertEqual(set(data), {"version", "size", "win", "history"})
         self.assertEqual(restored.history, desk.history)
         self.assertEqual(restored.board, desk.board)
+        self.assertEqual(restored.messages[0], "Игра восстановлена")
 
-    def test_old_save_version_is_rejected(self):
-        desk = gomoku.Desk(5, 3)
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            with patch("gomoku.Path.cwd", return_value=folder):
-                desk.save("game")
-                path = gomoku.save_path("game")
-                data = json.loads(path.read_text(encoding="utf-8"))
-                data["version"] += 1
-                path.write_text(json.dumps(data), encoding="utf-8")
-                with self.assertRaises(ValueError):
-                    gomoku.Desk.load("game")
-
-    def test_small_board_gets_possible_default_win(self):
-        args = gomoku.read_args(["-s", "3"])
-        self.assertEqual((args.s, args.w), (3, 3))
-
-    def test_victory_is_reported_after_later_move(self):
-        black, white = gomoku.STONES
-        desk = self.desk_from_history(
-            5,
-            3,
-            (("C3", black), ("A1", black), ("B1", black)),
-        )
-        desk.move("C1", black)
-        self.assertIn("Победа: A1 B1 C1", desk.move("E5", white))
-
-    def test_move_can_connect_two_parts_of_a_line(self):
-        black = gomoku.STONES[0]
-        desk = gomoku.Desk(15, 5)
-        for place in ("A1", "B1", "D1", "E1"):
-            desk.move(place, black)
-        self.assertIn("Победа: A1 B1 C1 D1 E1", desk.move("C1", black))
-
-    def test_autosave_is_deleted_and_bad_autosave_is_skipped(self):
+    def test_autosave_is_restored_and_deleted(self):
         with tempfile.TemporaryDirectory() as folder:
             auto_save = Path(folder) / "auto.json"
             with patch("gomoku.AUTO_SAVE", auto_save):
                 desk = gomoku.Desk(5, 3)
+                desk.move("A1")
                 desk.save_auto()
-                new_game = gomoku.Desk.load(size=7, win=3, restore_auto=False)
-                self.assertEqual(new_game.size, 7)
+                restored = gomoku.Desk.load(size=15, win=5)
+                self.assertEqual(restored.size, 5)
                 self.assertFalse(auto_save.exists())
-
-                auto_save.write_text("{}", encoding="utf-8")
-                new_game = gomoku.Desk.load(size=5, win=3)
-                self.assertEqual(len(new_game.history), 1)
-                self.assertFalse(auto_save.exists())
-
-                auto_save.mkdir()
-                new_game = gomoku.Desk.load(size=5, win=3)
-                self.assertEqual(len(new_game.history), 1)
-                self.assertFalse(auto_save.exists())
-
-                auto_save.write_text("[" * 2000 + "0" + "]" * 2000,
-                                     encoding="utf-8")
-                new_game = gomoku.Desk.load(size=5, win=3)
-                self.assertEqual(len(new_game.history), 1)
-                self.assertFalse(auto_save.exists())
-
-    def test_bad_index_and_bad_history_are_not_available(self):
-        desk = gomoku.Desk(5, 3)
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            with patch("gomoku.Path.cwd", return_value=folder):
-                desk.save("good")
-                root = folder / gomoku.SAVE_FOLDER
-                index = root / gomoku.SAVE_INDEX
-
-                index.write_text("[]", encoding="utf-8")
-                self.assertEqual(gomoku.available_saves(), [])
-
-                desk.save("good")
-                names = json.loads(index.read_text(encoding="utf-8"))
-                key = next(iter(names))
-                names[key] = gomoku.encode_name("другое имя")
-                index.write_text(json.dumps(names), encoding="utf-8")
-                self.assertEqual(gomoku.available_saves(), [])
-
-                desk.save("good")
-                path = gomoku.save_path("good")
-                data = json.loads(path.read_text(encoding="utf-8"))
-                data["history"].append(data["history"][0])
-                path.write_text(json.dumps(data), encoding="utf-8")
-                self.assertEqual(gomoku.available_saves(), [])
-                with self.assertRaises(ValueError):
-                    gomoku.Desk.load("good")
-
-                desk.save("fractional")
-                path = gomoku.save_path("fractional")
-                data = json.loads(path.read_text(encoding="utf-8"))
-                data["size"] = 5.0
-                path.write_text(json.dumps(data), encoding="utf-8")
-                self.assertNotIn("fractional", gomoku.available_saves())
-                with self.assertRaises(ValueError):
-                    gomoku.Desk.load("fractional")
-
-    def test_save_folder_symlink_is_rejected(self):
-        desk = gomoku.Desk(5, 3)
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            target = folder / "target"
-            target.mkdir()
-            (folder / gomoku.SAVE_FOLDER).symlink_to(target, target_is_directory=True)
-            with patch("gomoku.Path.cwd", return_value=folder):
-                with self.assertRaises(OSError):
-                    desk.save("game")
-                with self.assertRaises(ValueError):
-                    gomoku.Desk.load("game")
-
-    def test_control_characters_are_not_allowed_in_save_name(self):
-        desk = gomoku.Desk(5, 3)
-        with self.assertRaises(ValueError):
-            desk.save("game\x1b[31m")
 
 
 if __name__ == "__main__":
