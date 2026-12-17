@@ -1,5 +1,4 @@
 __pycache__/
 *.pyc
 .idea/
-gomoku_autosave.json
-.gomoku_saves/
+*.json
